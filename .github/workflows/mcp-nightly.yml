@@ -29,6 +29,7 @@ jobs:
           REQUESTED_REPO: ${{ inputs.repo }}
         run: |
           python3 - <<'PY'
+          import http.client
           import json
           import os
           import re
@@ -71,7 +72,7 @@ jobs:
                           break
                   else:
                       raise ValueError('Public repository listing exceeded ten pages.')
-              except (OSError, ValueError, KeyError, TypeError):
+              except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
                   print('::warning::Could not compare the inventory to the public GitHub fleet.')
               else:
                   if public_repos != set(repos):
@@ -83,7 +84,7 @@ jobs:
   verify:
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       max-parallel: 10
@@ -98,23 +99,24 @@ jobs:
           enable-cache: false
 
       - name: Verify integrity and test locked and latest dependencies
+        id: verify
         env:
           REPO: ${{ matrix.repo }}
-          GIT_TERMINAL_PROMPT: '0'
         run: |
           python3 - <<'PY'
           import hashlib
           import json
           import os
+          import secrets
+          import shutil
           import subprocess
           import xml.etree.ElementTree as ET
           from pathlib import Path
+          from tempfile import mkdtemp
 
           repo = os.environ['REPO']
           temp = Path(os.environ['RUNNER_TEMP'])
-          checkout = temp / 'mcp-source'
           fleet = json.loads(Path('.github/mcp-nightly-fleet.json').read_text())
-          contract = checkout / fleet['contract_path']
           marker = fleet['contract_marker'].encode()
           result = {
               'integrity': 'fail',
@@ -125,21 +127,39 @@ jobs:
               'error_summary': '',
           }
 
-          def check_integrity():
+          def run_repo(command, limit, cwd, **extra_env):
+              env = {
+                  'HOME': str(home),
+                  'PATH': f'{scratch}:/usr/local/bin:/usr/bin:/bin',
+                  'TMPDIR': str(repo_tmp),
+                  **extra_env,
+              }
+              # A separate UID protects runner files. Exiting the PID namespace also
+              # kills and reaps any background processes left by the command.
+              log_token = secrets.token_hex(16)
+              print(f'::stop-commands::{log_token}', flush=True)
               try:
-                  subprocess.run(
-                      ['git', 'clone', '--depth=1', '--single-branch', '--branch', 'main',
-                       '--', f'https://github.com/RosenAdvertising/{repo}.git', str(checkout)],
-                      check=True, timeout=120,
-                  )
-              except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                  return 'Could not check out public main.'
+                  return subprocess.run(
+                      ['sudo', '-n', 'unshare', '--fork', '--pid', '--kill-child', '--mount-proc',
+                       '--', 'setpriv', '--reuid=nobody', '--regid=nogroup', '--clear-groups',
+                       '--no-new-privs', '--', 'env', '-i',
+                       *(f'{key}={value}' for key, value in env.items()),
+                       'timeout', '--foreground', '--kill-after=5s', limit, *command],
+                      cwd=cwd, stdin=subprocess.DEVNULL,
+                  ).returncode
+              finally:
+                  print(f'::{log_token}::', flush=True)
+
+          def check_integrity(checkout):
+              contract = checkout / fleet['contract_path']
               try:
                   if not contract.resolve().is_relative_to(checkout.resolve()):
                       return 'The contract path resolves outside the checkout.'
                   source = contract.read_bytes()
               except OSError:
                   return 'The contract file could not be read.'
+              # Owned RosenAdvertising/*-mcp repos use a repo-specific header above
+              # the shared marker by design. The integrity pin covers the body.
               header, separator, body = source.partition(marker)
               if not separator or (header and not header.endswith(b'\n')) or marker in body:
                   return 'The contract marker is missing or duplicated.'
@@ -147,28 +167,30 @@ jobs:
                   return 'The shared contract body does not match its pin.'
               return ''
 
-          def run_leg(leg, sync_flag, attempt):
-              env = os.environ.copy()
-              env['UV_PROJECT_ENVIRONMENT'] = str(temp / f'venv-{leg}')
-              report = temp / f'{leg}-{attempt}.xml'
+          def run_leg(checkout, leg, sync_flag, attempt):
+              venv = str(work / f'venv-{leg}')
+              report = work / f'{leg}-{attempt}.xml'
               print(f'::group::{leg} dependencies, attempt {attempt}', flush=True)
               try:
-                  subprocess.run(
-                      ['timeout', '--kill-after=5s', '5m', 'uv', 'sync', sync_flag, '--all-extras'],
-                      cwd=checkout, env=env, check=True,
+                  sync = run_repo(
+                      [str(uv), 'sync', sync_flag, '--all-extras'],
+                      '5m', checkout, UV_PROJECT_ENVIRONMENT=venv,
                   )
-              except subprocess.CalledProcessError:
-                  return 'dependency sync failed or timed out'
-              else:
-                  test = subprocess.run(
-                      ['timeout', '--kill-after=5s', '10s', 'uv', 'run', '--no-sync',
+                  if sync:
+                      return 'dependency sync failed or timed out'
+                  # --no-sync leaves the synced environment and lockfile in place.
+                  # --with supplies pytest as a temporary overlay.
+                  test = run_repo(
+                      [str(uv), 'run', '--no-sync', '--with', 'pytest',
                        'python', '-m', 'pytest', '-o', 'addopts=', '-o', 'xfail_strict=true',
                        '--junitxml', str(report),
                        fleet['contract_path']],
-                      cwd=checkout, env=env,
+                      '60s', checkout, UV_PROJECT_ENVIRONMENT=venv,
                   )
-                  if test.returncode:
+                  if test:
                       return 'contract test failed or timed out'
+                  if report.is_symlink() or not report.is_file():
+                      return 'contract test did not produce a regular report file'
                   try:
                       cases = list(ET.parse(report).iter('testcase'))
                   except (OSError, ET.ParseError):
@@ -179,23 +201,56 @@ jobs:
               finally:
                   print('::endgroup::', flush=True)
 
-          error = check_integrity()
-          if error:
-              result['error_summary'] = error
-          else:
+          def verify():
+              # Retry a failed clone once, using a fresh destination after a partial clone.
+              for attempt in (1, 2):
+                  checkout = work / f'source-{attempt}'
+                  clone = run_repo(
+                      ['git', 'clone', '--depth=1', '--single-branch', '--branch', 'main',
+                       '--', f'https://github.com/RosenAdvertising/{repo}.git', str(checkout)],
+                      '120s', work, GIT_TERMINAL_PROMPT='0',
+                  )
+                  if not clone:
+                      break
+              else:
+                  result['error_summary'] = 'Could not check out public main.'
+                  return
+
+              error = check_integrity(checkout)
+              if error:
+                  result['error_summary'] = error
+                  return
               result['integrity'] = 'pass'
               errors = []
               for leg, flag in [('locked', '--locked'), ('latest', '--upgrade')]:
-                  error = run_leg(leg, flag, 1)
+                  error = run_leg(checkout, leg, flag, 1)
                   if error:
                       result[f'{leg}_retried'] = True
-                      error = run_leg(leg, flag, 2)
+                      error = run_leg(checkout, leg, flag, 2)
                   result[leg] = 'fail' if error else 'pass'
                   if error:
                       errors.append(f'{leg}: {error}')
               result['error_summary'] = '; '.join(errors)
 
-          (temp / f'result-{repo}.json').write_text(json.dumps(result) + '\n')
+          scratch = Path(mkdtemp(prefix='mcp-nightly-', dir='/tmp'))
+          try:
+              scratch.chmod(0o755)
+              uv = scratch / 'uv'
+              shutil.copy2(shutil.which('uv'), uv)
+              work, home, repo_tmp = (scratch / name for name in ('work', 'home', 'tmp'))
+              for directory in (work, home, repo_tmp):
+                  directory.mkdir()
+              subprocess.run(['sudo', '-n', 'chown', 'nobody:nogroup', work, home, repo_tmp], check=True)
+              verify()
+          finally:
+              subprocess.run(['sudo', '-n', 'rm', '-rf', '--', scratch], check=True)
+
+          # Publish a private, per-run path only after all repository processes exit.
+          result_dir = Path(mkdtemp(prefix='mcp-nightly-result-', dir=temp))
+          result_path = result_dir / f'result-{repo}.json'
+          result_path.write_text(json.dumps(result) + '\n')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'result_path={result_path}', file=output)
           if result['error_summary']:
               raise SystemExit(result['error_summary'])
           print('Integrity, locked, and latest passed.')
@@ -206,7 +261,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: result-${{ matrix.repo }}
-          path: ${{ runner.temp }}/result-${{ matrix.repo }}.json
+          path: ${{ steps.verify.outputs.result_path }}
           if-no-files-found: error
           overwrite: true
 
@@ -226,6 +281,7 @@ jobs:
         with:
           pattern: result-*
           path: ${{ runner.temp }}/mcp-nightly-results
+          merge-multiple: true
 
       - name: Write schema v1 summary and check the outcome
         env:
@@ -262,14 +318,14 @@ jobs:
           if os.environ['DOWNLOAD_RESULT'] != 'success':
               problems.append('Result artifact download did not succeed.')
 
-          artifact_names = {f'result-{repo}' for repo in selected}
+          artifact_names = {f'result-{repo}.json' for repo in selected}
           if results_dir.is_dir() and any(path.name not in artifact_names for path in results_dir.iterdir()):
               problems.append('An unexpected repository result artifact was downloaded.')
 
           for repo in selected:
               name = f'result-{repo}'
               try:
-                  row = json.loads((results_dir / name / f'{name}.json').read_text())
+                  row = json.loads((results_dir / f'{name}.json').read_text())
                   if (not isinstance(row, dict)
                           or set(row) != {*legs, *flags, 'error_summary'}
                           or any(row[leg] not in ('pass', 'fail', 'skipped') for leg in legs)
