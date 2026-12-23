@@ -1,0 +1,325 @@
+name: MCP nightly fleet
+
+on:
+  schedule:
+    - cron: '15 16 * * *'
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: 'Optional fleet repository name, including the -mcp suffix'
+        type: string
+        required: false
+
+permissions: { contents: read }
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      expected_count: ${{ steps.plan.outputs.expected_count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Plan the fleet matrix
+        id: plan
+        env:
+          REQUESTED_REPO: ${{ inputs.repo }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+
+          fleet = json.loads(Path('.github/mcp-nightly-fleet.json').read_text())
+          repos = fleet['repos']
+          count = fleet['expected_count']
+          if not all(re.fullmatch(r'[a-z0-9][a-z0-9-]*-mcp', name) for name in repos):
+              raise SystemExit('The fleet inventory contains an invalid repository name.')
+          if len(repos) != count or len(set(repos)) != count or count < 1:
+              raise SystemExit('The fleet inventory does not contain the expected number of unique repos.')
+
+          requested = os.environ['REQUESTED_REPO'].strip()
+          if requested and requested not in repos:
+              raise SystemExit('The requested repository is not in the fleet inventory.')
+          selected = [requested] if requested else repos
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'matrix={json.dumps({"repo": selected})}', file=output)
+              print(f'expected_count={len(selected)}', file=output)
+
+          if not requested:
+              # Discovery is advisory. Only the checked-in inventory controls the matrix.
+              try:
+                  public_repos = set()
+                  for page in range(1, 11):
+                      request = Request(
+                          'https://api.github.com/orgs/RosenAdvertising/repos'
+                          f'?type=public&sort=full_name&per_page=100&page={page}',
+                          headers={'User-Agent': 'oss-workflows-mcp-nightly'},
+                      )
+                      with urlopen(request, timeout=10) as response:
+                          rows = json.load(response)
+                      public_repos.update(
+                          row['name'].lower() for row in rows
+                          if row['private'] is False and row['name'].lower().endswith('-mcp')
+                      )
+                      if len(rows) < 100:
+                          break
+                  else:
+                      raise ValueError('Public repository listing exceeded ten pages.')
+              except (OSError, ValueError, KeyError, TypeError):
+                  print('::warning::Could not compare the inventory to the public GitHub fleet.')
+              else:
+                  if public_repos != set(repos):
+                      unlisted = sorted(public_repos.difference(repos))
+                      missing = sorted(set(repos).difference(public_repos))
+                      print(f'::warning::Public fleet differs from inventory. Unlisted: {unlisted}. Missing: {missing}.')
+          PY
+
+  verify:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Verify integrity and test locked and latest dependencies
+        env:
+          REPO: ${{ matrix.repo }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          repo = os.environ['REPO']
+          temp = Path(os.environ['RUNNER_TEMP'])
+          checkout = temp / 'mcp-source'
+          fleet = json.loads(Path('.github/mcp-nightly-fleet.json').read_text())
+          contract = checkout / fleet['contract_path']
+          marker = fleet['contract_marker'].encode()
+          result = {
+              'integrity': 'fail',
+              'locked': 'skipped',
+              'latest': 'skipped',
+              'locked_retried': False,
+              'latest_retried': False,
+              'error_summary': '',
+          }
+
+          def check_integrity():
+              try:
+                  subprocess.run(
+                      ['git', 'clone', '--depth=1', '--single-branch', '--branch', 'main',
+                       '--', f'https://github.com/RosenAdvertising/{repo}.git', str(checkout)],
+                      check=True, timeout=120,
+                  )
+              except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                  return 'Could not check out public main.'
+              try:
+                  if not contract.resolve().is_relative_to(checkout.resolve()):
+                      return 'The contract path resolves outside the checkout.'
+                  source = contract.read_bytes()
+              except OSError:
+                  return 'The contract file could not be read.'
+              header, separator, body = source.partition(marker)
+              if not separator or (header and not header.endswith(b'\n')) or marker in body:
+                  return 'The contract marker is missing or duplicated.'
+              if hashlib.sha256(body).hexdigest() != fleet['contract_sha256']:
+                  return 'The shared contract body does not match its pin.'
+              return ''
+
+          def run_leg(leg, sync_flag, attempt):
+              env = os.environ.copy()
+              env['UV_PROJECT_ENVIRONMENT'] = str(temp / f'venv-{leg}')
+              report = temp / f'{leg}-{attempt}.xml'
+              print(f'::group::{leg} dependencies, attempt {attempt}', flush=True)
+              try:
+                  subprocess.run(
+                      ['timeout', '--kill-after=5s', '5m', 'uv', 'sync', sync_flag, '--all-extras'],
+                      cwd=checkout, env=env, check=True,
+                  )
+              except subprocess.CalledProcessError:
+                  return 'dependency sync failed or timed out'
+              else:
+                  test = subprocess.run(
+                      ['timeout', '--kill-after=5s', '10s', 'uv', 'run', '--no-sync',
+                       'python', '-m', 'pytest', '-o', 'addopts=', '-o', 'xfail_strict=true',
+                       '--junitxml', str(report),
+                       fleet['contract_path']],
+                      cwd=checkout, env=env,
+                  )
+                  if test.returncode:
+                      return 'contract test failed or timed out'
+                  try:
+                      cases = list(ET.parse(report).iter('testcase'))
+                  except (OSError, ET.ParseError):
+                      return 'contract test did not produce a valid report'
+                  if not cases or any(case.find('skipped') is not None for case in cases):
+                      return 'contract test collected no cases or reported an unapproved skip or xfail'
+                  return ''
+              finally:
+                  print('::endgroup::', flush=True)
+
+          error = check_integrity()
+          if error:
+              result['error_summary'] = error
+          else:
+              result['integrity'] = 'pass'
+              errors = []
+              for leg, flag in [('locked', '--locked'), ('latest', '--upgrade')]:
+                  error = run_leg(leg, flag, 1)
+                  if error:
+                      result[f'{leg}_retried'] = True
+                      error = run_leg(leg, flag, 2)
+                  result[leg] = 'fail' if error else 'pass'
+                  if error:
+                      errors.append(f'{leg}: {error}')
+              result['error_summary'] = '; '.join(errors)
+
+          (temp / f'result-{repo}.json').write_text(json.dumps(result) + '\n')
+          if result['error_summary']:
+              raise SystemExit(result['error_summary'])
+          print('Integrity, locked, and latest passed.')
+          PY
+
+      - name: Upload repository result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: result-${{ matrix.repo }}
+          path: ${{ runner.temp }}/result-${{ matrix.repo }}.json
+          if-no-files-found: error
+          overwrite: true
+
+  summarize:
+    needs: [plan, verify]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download repository results
+        id: download
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          pattern: result-*
+          path: ${{ runner.temp }}/mcp-nightly-results
+
+      - name: Write schema v1 summary and check the outcome
+        env:
+          REQUESTED_REPO: ${{ inputs.repo }}
+          PLANNED_MATRIX: ${{ needs.plan.outputs.matrix }}
+          PLANNED_COUNT: ${{ needs.plan.outputs.expected_count }}
+          PLAN_RESULT: ${{ needs.plan.result }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          DOWNLOAD_RESULT: ${{ steps.download.outcome }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          temp = Path(os.environ['RUNNER_TEMP'])
+          results_dir = temp / 'mcp-nightly-results'
+          fleet = json.loads(Path('.github/mcp-nightly-fleet.json').read_text())
+          requested = os.environ['REQUESTED_REPO'].strip()
+          selected = [requested] if requested in fleet['repos'] else fleet['repos']
+          expected = 1 if requested in fleet['repos'] else fleet['expected_count']
+          legs = ('integrity', 'locked', 'latest')
+          flags = ('locked_retried', 'latest_retried')
+          repos = {}
+          problems = []
+
+          if os.environ['PLAN_RESULT'] != 'success':
+              problems.append('Plan job did not succeed.')
+          elif (json.loads(os.environ['PLANNED_MATRIX']) != {'repo': selected}
+                or os.environ['PLANNED_COUNT'] != str(expected)):
+              problems.append('The planned matrix differs from the selected inventory.')
+          if os.environ['VERIFY_RESULT'] != 'success':
+              problems.append('Verify job did not succeed.')
+          if os.environ['DOWNLOAD_RESULT'] != 'success':
+              problems.append('Result artifact download did not succeed.')
+
+          artifact_names = {f'result-{repo}' for repo in selected}
+          if results_dir.is_dir() and any(path.name not in artifact_names for path in results_dir.iterdir()):
+              problems.append('An unexpected repository result artifact was downloaded.')
+
+          for repo in selected:
+              name = f'result-{repo}'
+              try:
+                  row = json.loads((results_dir / name / f'{name}.json').read_text())
+                  if (not isinstance(row, dict)
+                          or set(row) != {*legs, *flags, 'error_summary'}
+                          or any(row[leg] not in ('pass', 'fail', 'skipped') for leg in legs)
+                          or any(type(row[flag]) is not bool for flag in flags)
+                          or not isinstance(row['error_summary'], str)
+                          or len(row['error_summary']) > 4096):
+                      raise ValueError('Invalid result fields.')
+              except FileNotFoundError:
+                  continue
+              except (OSError, ValueError, RecursionError):
+                  problems.append(f'{repo} produced an invalid result artifact.')
+                  continue
+              repos[repo] = row
+
+          counts = {f'{leg}_failed': sum(row[leg] != 'pass' for row in repos.values()) for leg in legs}
+          counts['missing_repos'] = len(set(selected).difference(repos))
+          counts['retried'] = sum(any(row[flag] for flag in flags) for row in repos.values())
+          summary = {
+              'schema_version': 1,
+              'run_id': int(os.environ['GITHUB_RUN_ID']),
+              'contract_pin': fleet['contract_sha256'],
+              'expected_repos': expected,
+              'reported_repos': len(repos),
+              'counts': counts,
+              'repos': repos,
+          }
+          (temp / 'mcp-nightly-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as step_summary:
+              print('## MCP nightly fleet', file=step_summary)
+              print(f'\nReported **{len(repos)} / {expected}** repositories.\n', file=step_summary)
+              for key, count in counts.items():
+                  print(f'- {key.replace("_", " ").capitalize()}: {count}', file=step_summary)
+              for problem in problems:
+                  print(f'- {problem}', file=step_summary)
+              print('\n| Repository | Integrity | Locked | Latest |\n| --- | --- | --- | --- |', file=step_summary)
+              for repo in selected:
+                  row = repos.get(repo, {})
+                  statuses = ' | '.join(row.get(leg, 'missing') for leg in legs)
+                  print(f'| {repo} | {statuses} |', file=step_summary)
+
+          if problems or any(counts[key] for key in counts if key != 'retried'):
+              raise SystemExit('MCP nightly verification failed. See the step summary.')
+          PY
+
+      - name: Upload nightly summary
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mcp-nightly-summary
+          path: ${{ runner.temp }}/mcp-nightly-summary.json
+          if-no-files-found: error
+          overwrite: true
